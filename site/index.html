@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Laravel Rust vs Eloquent vs PDO: Risk-Scoring Benchmark</title>
+<meta name="description" content="A single-machine benchmark of recomputing risk scores for 20,000 compliance findings in Laravel Rust, Eloquent and plain PDO, with the caveats.">
+<style>
+  :root {
+    --bg: #fafaf8; --fg: #1c1c1a; --muted: #5d5d58; --line: #dcdcd4; --card: #ffffff;
+    --accent: #a8431a; --warn-bg: #fff6e0; --warn-line: #e3c36a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151514; --fg: #ececE6; --muted: #a2a29a; --line: #3a3a36; --card: #1d1d1b;
+      --accent: #f0905f; --warn-bg: #2b2415; --warn-line: #6b5726;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg);
+    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { max-width: 800px; margin: 0 auto; padding: 32px 16px 64px; }
+  h1 { font-size: 1.7rem; line-height: 1.25; margin: 0 0 8px; }
+  h2 { font-size: 1.2rem; margin: 40px 0 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+  p { margin: 0 0 12px; }
+  a { color: var(--accent); }
+  .sub { color: var(--muted); margin-bottom: 20px; }
+  .tablewrap { overflow-x: auto; margin: 12px 0 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); }
+  table { border-collapse: collapse; width: 100%; font-size: 0.93rem; }
+  th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  tr:last-child td { border-bottom: 0; }
+  th { font-weight: 600; background: color-mix(in srgb, var(--line) 35%, transparent); white-space: nowrap; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .note { font-size: 0.88rem; color: var(--muted); }
+  .caveat { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 8px; padding: 12px 16px; margin: 12px 0; }
+  .caveat p:last-child { margin-bottom: 0; }
+  .superseded { opacity: 0.8; }
+  code { font: 0.9em ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: color-mix(in srgb, var(--line) 40%, transparent); padding: 1px 5px; border-radius: 4px; }
+  ul { padding-left: 1.2rem; margin: 8px 0 12px; }
+  li { margin-bottom: 6px; }
+  footer { margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--line); color: var(--muted); font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<main>
+
+<h1>Laravel Rust vs Eloquent vs PDO: recomputing risk scores</h1>
+<p class="sub">A small, honest benchmark. One machine, one job, caveats included.</p>
+
+<p>Enterprise governance, risk and compliance (GRC) software often has a recurring job that recomputes a composite
+risk score for every open finding. It gets slower as the dataset grows, and nobody wants to rewrite the whole
+case-management app to fix it. This project tests the incremental option: keep the PHP/Laravel app, share one
+database with a <strong>Laravel Rust</strong> app, and move only that job to Rust.</p>
+
+<p>The job: for each of 20,000 synthetic findings, compute
+<code>severity*3.0 + likelihood*2.5 + min(days_open/30, 5)*2.0 + repeat_count*1.5</code> and write it back. The same rows, in the
+same SQLite file, were processed by three implementations.</p>
+
+<h2>Results: one transaction per run</h2>
+<p>Each engine wraps the whole recompute in a single transaction, so per-row commit cost is not what is being measured.
+Numbers are findings per second (higher is better) and are <strong>approximate</strong>.</p>
+
+<div class="tablewrap">
+<table>
+  <thead><tr><th>Implementation</th><th class="num">Typical findings/sec</th><th>What we saw</th></tr></thead>
+  <tbody>
+    <tr><td>PHP, hand-written PDO loop</td><td class="num">&asymp; 200,000</td>
+        <td>Medians 197k&ndash;218k across sessions. Runs take only about 0.1s, so it is noisy (rounds from 119k to 256k).</td></tr>
+    <tr><td>Laravel Rust, raw SQL for read and write</td><td class="num">&asymp; 45,000&ndash;65,000</td>
+        <td>Medians 47.7k&ndash;66.6k across sessions.</td></tr>
+    <tr><td>Laravel Rust, raw SQL write, model read</td><td class="num">&asymp; 45,000&ndash;55,000</td>
+        <td>Medians 46.6k&ndash;54.6k across sessions.</td></tr>
+    <tr><td>Laravel Rust, model <code>update!</code> (the idiomatic path)</td><td class="num">&asymp; 25,000&ndash;38,000</td>
+        <td>Medians about 37k in three sessions. Single runs ranged from 24.9k to 38.2k, and two later verification runs
+            gave 15.9k and 32.2k.</td></tr>
+    <tr><td>PHP, Laravel Eloquent (<code>chunkById</code> + <code>save()</code> per row)</td><td class="num">&asymp; 4,100&ndash;4,500</td>
+        <td>Medians 4.46k&ndash;4.50k across rounds; a later verification run gave 4.13k.</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="note">Rust's timing varied a lot on this machine, by more than 2x within a single 3-round session
+and by even more across sessions. Treat these as ranges, not as one precise figure for any implementation.</p>
+
+<h3>What this does and doesn&rsquo;t say</h3>
+<ul>
+  <li><strong>Supported:</strong> Laravel Rust on its idiomatic model path was roughly 8x faster than Eloquent for this job, and roughly 10&ndash;12x faster
+      using raw SQL.</li>
+  <li><strong>Not supported:</strong> &ldquo;Rust is faster than PHP&rdquo; in general. A hand-written PDO loop was about 4&ndash;5x faster than
+      Laravel Rust here. The honest comparison for a Laravel team is Rust against Eloquent, not against hand-tuned SQL.</li>
+</ul>
+
+<h2>Earlier run (superseded)</h2>
+<div class="caveat">
+<p><strong>Do not quote these numbers.</strong> The first benchmark committed after every row. That measured disk commits more than
+language speed, and it was also not like-for-like: Laravel Rust opens SQLite with <code>journal_mode=WAL</code> and
+<code>synchronous=NORMAL</code> by default, while PHP's PDO uses <code>synchronous=FULL</code>, so PHP paid for a flush on
+every commit and Rust did not. That inflated Rust's lead.</p>
+</div>
+<div class="tablewrap superseded">
+<table>
+  <thead><tr><th>Implementation (commit per row)</th><th class="num">findings/sec</th></tr></thead>
+  <tbody>
+    <tr><td>Laravel Rust</td><td class="num">4,230</td></tr>
+    <tr><td>PHP PDO</td><td class="num">661</td></tr>
+    <tr><td>PHP Eloquent</td><td class="num">486</td></tr>
+  </tbody>
+</table>
+</div>
+<p class="note">Shown for transparency only. Fixed by batching each run into one transaction (table above).</p>
+
+<h2>Key caveats</h2>
+<ul>
+  <li><strong>One machine.</strong> A single Windows laptop (Intel Core 5 120U). No other hardware, OS or filesystem was tested.</li>
+  <li><strong>Few rounds.</strong> 3 interleaved rounds per session (7 for one follow-up). Medians from so few runs are weak estimates.</li>
+  <li><strong>SQLite, single writer.</strong> Per-statement round-trip costs on MySQL or Postgres over a network would change the picture.</li>
+  <li><strong>Durability setting mismatch.</strong> Laravel Rust defaults to WAL with <code>synchronous=NORMAL</code>; PDO defaults to <code>FULL</code>. It no longer affects the
+      batched results (one commit per run), but it invalidated the first run.</li>
+  <li><strong>In-loop timing only.</strong> Process start-up and framework boot are excluded.</li>
+  <li><strong>Unexplained Rust overhead.</strong> With an index on <code>risk_score</code>, Rust's per-row cost was about 17&micro;s versus about 7&micro;s without it, even for writes to a
+      non-indexed column. I could not reproduce this outside the framework or find the cause, so Rust figures above include that effect.</li>
+  <li><strong>Correctness was checked.</strong> After each run, all 20,000 scores matched the formula (0 mismatches), and the engines processed identical rows.</li>
+</ul>
+
+<h2>Code and full write-up</h2>
+<p>Everything is in the repository: the Rust app, the Laravel app, the PDO baseline, the benchmark notes and a detailed <code>RESULTS.md</code>.</p>
+<p><a href="https://github.com/abhinand-codes/laravel-rust-risk-scoring-project">github.com/abhinand-codes/laravel-rust-risk-scoring-project</a></p>
+
+<footer>Laravel Rust 0.5.0 (beta), Laravel 13.49, PHP 8.3, Rust 1.100. Synthetic data only.</footer>
+
+</main>
+</body>
+</html>
