@@ -246,3 +246,54 @@ from the formula by more than 1e-9.
   Eloquent's ~4,477/s from section 7.
 - Hand-written PDO vs laravel-rust: **3.7x** (raw) to **5.3x** (model `update!`) faster.
 - Same caveats as section 7: one machine, one dataset, single-writer SQLite, in-loop time only, no profiling.
+
+## 9. Fully raw Rust variant (raw read + raw write): is it model hydration?
+
+**Added (and nothing else):** `risk:recompute-fullraw`
+(`rust-risk-engine/src/console/recompute_risk_scores_fullraw.rs`, plus a `mod` line). Same single
+transaction (`db::begin()` + `scope` + `commit()`) and the same raw `UPDATE` per row as
+`risk:recompute-raw`, but the read is also raw SQL: the same keyset query as the PDO script
+(`WHERE id > {last_id} ORDER BY id LIMIT 500`) mapped with `db::FromRow` / `select_as`, so **no models are
+hydrated**. The other commands are unchanged. Purpose: separate model-hydration cost from per-query
+driver cost in the Rust per-row time.
+
+**Run A: 4 variants, 3 interleaved rounds** (same dataset, fingerprint `13f6431734702ac2eb99b0654ba66feb`):
+
+| Engine | findings/sec (median) | time (median) | min - max findings/sec |
+|---|---|---|---|
+| PHP PDO | 218,074 | 0.092s | 151,500 - 256,112 |
+| Rust, fully raw (raw read + raw write) | 66,619 | 0.300s | 45,320 - 74,174 |
+| Rust, raw write, model read (`chunk_by_id`) | 54,644 | 0.366s | 48,848 - 64,877 |
+| Rust, model `update!` + `chunk_by_id` | 36,959 | 0.541s | 24,916 - 38,241 |
+
+Noisy: the model variant had a 0.803s outlier (round 3), and the raw and fully-raw ranges overlap
+heavily, so run A alone could not separate them.
+
+**Run B: raw vs fully raw vs PDO, 7 interleaved rounds** (to resolve that overlap):
+
+| Engine | findings/sec (median) | time (median) | min - max findings/sec |
+|---|---|---|---|
+| PHP PDO | 198,514 | 0.101s | 194,928 - 209,562 |
+| Rust, fully raw | 47,664 | 0.420s | 42,130 - 53,113 |
+| Rust, raw write, model read | 46,628 | 0.429s | 44,876 - 50,886 |
+
+Correctness: every run in A and B had 20,000 non-null `risk_score`/`scored_at` rows, 0 differing from
+the formula at 1e-9, and an identical input fingerprint.
+
+**Reading it**
+- **Model hydration is not the bottleneck.** With 7 rounds, fully raw (47.7k/s) and raw-write-with-model-read
+  (46.6k/s) are indistinguishable (ranges overlap almost completely). Removing hydration bought nothing
+  measurable.
+- **PDO is still about 4.2x faster than fully raw Rust** in run B (about 3.3x in run A). Fully raw Rust
+  costs about 21us per row versus about 5us for PDO. So roughly 15us per row is spent somewhere in the
+  per-query path itself, not in the model layer.
+- The per-query cost is **not located**. A source comment in `sqlite.rs` mentions a "worker thread", so a
+  thread hop per query is a plausible cause, but that is a hypothesis; no profiling was done.
+- Absolute Rust numbers drifted between runs on this machine (raw write: 53.8k/s in section 8, 54.6k in
+  run A, 46.6k in run B). Quote Rust as roughly 40-55k/s and don't read much into differences below
+  about 20%. PDO was steady at roughly 200k/s.
+
+**Standing after this** (supersedes the ranges in sections 7-8)
+- laravel-rust vs Eloquent (~4,477/s): about 8x (model path) to about 10-12x (raw paths).
+- Hand-written PDO vs laravel-rust: about 4x faster than the best Rust variant tried, about 5x faster than
+  the model path. Same caveats as section 7 (one machine, one dataset, single-writer SQLite, in-loop time only).
