@@ -1,0 +1,20 @@
+# Build / dependency output
+rust-risk-engine/target/
+laravel-risk-app/vendor/
+laravel-risk-app/node_modules/
+
+# The actual data file (schema lives in migrations / schema.sql)
+shared/database.sqlite
+shared/database.sqlite-wal
+shared/database.sqlite-shm
+shared/database.sqlite-journal
+
+# Local environment files (use the .env.example versions)
+.env
+rust-risk-engine/.env
+laravel-risk-app/.env
+
+# Benchmark scratch files
+bench_results*.json
+bench*.ps1
+rust_out*.txt

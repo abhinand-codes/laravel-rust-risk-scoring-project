@@ -1,0 +1,248 @@
+# Results: PHP (PDO / Eloquent) vs Laravel Rust, risk-score recompute
+
+> **Read section 7 first.** Sections 3-4 are the original per-row-commit run. That run turned
+> out to be confounded (commit cost, and a durability-setting mismatch between the engines),
+> and its headline "Rust ~8.7x faster" is superseded by the transaction-batched rerun in section 7.
+
+Run on 2026-12-23. Windows 11, PHP 8.3.30 (CLI, ZTS, no opcache/xdebug), Laravel 13.49.0,
+Rust 1.100.1 (release build), laravel-rust 0.5.0. One shared SQLite file
+(`shared/database.sqlite`), 20,000 findings, all three engines doing a per-row
+`UPDATE` in 500-row id chunks.
+
+## 1. Did the Rust side compile cleanly?
+
+**No, but close: 3 errors in 2 files, ~3 edits, all fixed against the crate's bundled docs
+(`laravel-rust-0.5.0/docs/`).** Everything else (Cargo.toml, build.rs, migration, model,
+config, `app.rs`, `main.rs`, the `#[model]` / `row!` / `chunk_by_id` usage) compiled as
+written. Dependencies resolved and built on Rust 1.100.1 with the VS 2019 Build Tools.
+
+| File | Error | Cause | Fix (source: docs) |
+|---|---|---|---|
+| `console/recompute_risk_scores.rs` | E0596 cannot borrow `finding` as mutable | `update!` mutates the model; every doc example uses `let mut` / `Authenticated(mut user)` | `for finding in` -> `for mut finding in` |
+| `console/seed_findings.rs` | E0106 missing lifetime + E0599 `value_parser` not satisfied for `&Connection` | In a `#[command]` fn, every parameter except `&mut Console` is a clap CLI argument (console.md, "Arguments and options"). There is no injected `&Connection`. | Removed the `db: &Connection` param |
+| `console/seed_findings.rs` | (same call site) | `db.query("DELETE ...").statement()` depended on that param | `db::table("findings").truncate().await?` (queries.md, "Deletes"), plus `use laravel::db;` |
+
+Behavioral note on the fix: `truncate` on SQLite deletes rows **and resets the autoincrement
+counter** (per the docs); the original intent was just "clear the table", so this matches it.
+
+## 2. Verification of the run
+
+- `migrate` created `findings` in `shared/database.sqlite`.
+- `findings:seed --count 20000` -> 20,000 rows, ranges correct (severity 1-5, days_open 0-400, repeat_count 0-6).
+- After every recompute in the benchmark, I checked in SQL that all 20,000 rows had a non-null
+  `risk_score` and that **0 rows differed from the formula by more than 1e-9**. This held for
+  PDO, Eloquent and Rust in all 3 rounds.
+- The Eloquent `findings` migration, run on a scratch DB, produced a table whose columns /
+  types / nullability hash identically to the one Rust created.
+- A fingerprint (md5 of id, severity, likelihood, days_open, repeat_count for all rows) was
+  identical before and after every run, so all engines processed the same rows.
+
+## 3. Eloquent vs PHP-PDO (sanity check)
+
+Same machine, same data, medians of 3 interleaved rounds:
+
+| | findings/sec (median) | time (median) | min - max findings/sec |
+|---|---|---|---|
+| PHP PDO (`php-risk-cron/recompute.php`) | **660.6** | 30.275s | 592.8 - 665.9 |
+| PHP Eloquent (`chunkById(500)` + `save()` per row) | **485.5** | 41.191s | 477.1 - 537.8 |
+
+Eloquent is about **27% slower** than raw PDO (about 1.36x the time): the expected direction
+and a modest gap, so moving to real Eloquent did not change the picture drastically.
+
+**Do not compare to the 1855.8 findings/sec baseline from the sandbox.** On this Windows
+machine even raw PDO manages only ~660/sec, about 2.8x slower than that baseline. Different
+hardware, OS and filesystem, so that number is not a like-for-like reference. (Why this
+machine is slower was not investigated; per-row SQLite commit cost on NTFS is a plausible
+but unmeasured suspect.)
+
+## 4. Final: PHP (Eloquent) vs Rust, same data, same machine
+
+| Round | Eloquent findings/sec | Rust findings/sec |
+|---|---|---|
+| 1 | 537.8 (37.187s) | 4230.2 (4.728s) |
+| 2 | 477.1 (41.919s) | 3421.2 (5.846s) |
+| 3 | 485.5 (41.191s) | 7086.4 (2.822s) |
+| **median** | **485.5 (41.191s)** | **4230.2 (4.728s)** |
+
+Median speedup: **Rust ~8.7x faster than Eloquent** (~6.4x faster than raw PDO). The range
+over the 3 rounds is 7.0x (Rust round 2 vs Eloquent median) to 14.6x (Rust round 3 vs
+Eloquent median). An earlier standalone Rust run (before the benchmark script) gave
+4.720s / 4237.6 per sec, consistent with the median.
+
+Caveats, so these numbers aren't over-read:
+- **Rust was noisy**: 2.8s to 5.8s across rounds, a 2.1x spread, versus about 12% for the
+  PHP engines. With n=3 the median is a weak estimate. More rounds would be needed for a
+  confident figure.
+- Rust's run times were read off the console by hand. My script's regex missed them because
+  `console.success` doesn't go to a captured stdout. The three figures above are copied
+  from the printed output; `bench_results.json` has zeros for Rust and should be ignored.
+- All three engines write one auto-committed `UPDATE` per row. The workload is likely
+  dominated by SQLite commit / disk I/O rather than language CPU cost (suggested by the Rust
+  noise, but **not profiled**). Batching updates in a transaction would likely shrink the
+  gap for all three. This benchmarks the job as written, not the best possible version.
+- Single machine, single dataset (seed 42), PHP CLI without opcache.
+
+## 5. Notes on laravel-rust 0.5.0
+
+**Good**
+- The crate ships its own docs and they were accurate: `chunk_by_id`, `row!` + `Model::insert`,
+  `update!`, `db::table(..).truncate()`, `#[command]` with `#[arg(long, default_value_t)]` all
+  worked exactly as documented. Reading `~/.cargo/registry/src/*/laravel-rust-0.5.0/docs/` was
+  enough to fix every error; no source-diving needed.
+- Almost the whole scaffold compiled first try, and the result was correct on all 20,000 rows.
+- Interop with Laravel PHP is real: the Rust app and the Laravel app read and wrote the same
+  SQLite file. Both use a `migrations` table with an identical schema, so the two share
+  one migration log: after both ran, the table held the Rust migration (batch 1) and the
+  Laravel one (batch 2). I did not test how either framework behaves when it sees the
+  other's rows there beyond that.
+
+**Rough edges**
+- **Confusing error for a wrong parameter type in `#[command]`.** Injecting `&Connection`
+  yields a clap `value_parser` trait-bound wall plus an unrelated "missing lifetime specifier"
+  error. Nothing says "command parameters are CLI args". The docs explain it, but the
+  compiler output doesn't point there.
+- `update!` needing `mut` is standard Rust but easy to miss when iterating a stream of owned
+  models; the compiler message was clear here.
+- Timestamps written by Rust are RFC 3339 with offset (`2026-12-23T07:20:29.446263+00:00`),
+  while Laravel PHP writes `Y-m-d H:i:s`. I saw this in the data but did not test whether
+  Eloquent parses Rust-written timestamps back, so this is untested, not confirmed
+  broken. Worth a test before sharing tables across the two in production.
+- `console.success` output bypasses captured stdout in PowerShell, so scripting around its
+  output needs care.
+
+## 6. What changed vs the scaffold (for reproducibility)
+
+- Rust: the 3 edits in section 1. Nothing else touched.
+- New: `laravel-risk-app/` (Laravel 13.49.0 via composer). `.env`: `DB_DATABASE` ->
+  `shared/database.sqlite`, session/cache/queue moved off the DB (`file`/`file`/`sync`) so the
+  shared file isn't littered with framework tables. Added the `findings` migration (guarded
+  with `Schema::hasTable` because Rust may have created the table first), `Finding` model with
+  `computeRiskScore()`, `findings:seed {count=20000}` and `risk:recompute`
+  (`chunkById(500)` + `save()` per row).
+- Benchmark: seeded once with the Eloquent seeder (`mt_srand(42)`, same ranges as
+  `seed.php`), then 3 interleaved rounds of PDO -> Eloquent -> Rust, resetting only
+  `risk_score` and `scored_at` between runs. Script: the session scratchpad `bench.ps1`.
+
+## 7. Rerun with one transaction per engine (supersedes sections 3-4)
+
+**Change (and nothing else):** each engine's recompute now runs inside a single transaction.
+- Rust: `db::begin()`, loop inside `transaction.scope(async |_| { .. })`, then `transaction.commit()`.
+  `scope` is required: per the docs (database.md, "Managing a transaction yourself"), queries that
+  don't go through `tx` (here `chunk_by_id` and `update!`) only join the transaction inside `scope`.
+  Compiled clean on the first try.
+- PHP PDO: `beginTransaction()` before the loop, `commit()` right after it.
+- Eloquent: `DB::transaction(fn () => Finding::chunkById(500, ...))`.
+- In all three the clock starts before the transaction opens and stops after the commit, so
+  commit time is included for everyone.
+
+Same dataset (not re-seeded; input fingerprint identical to the first run:
+`13f6431734702ac2eb99b0654ba66feb`), `risk_score`/`scored_at` reset before every run, 3 interleaved
+rounds, medians below.
+
+| Engine | findings/sec (median) | time (median) | min - max findings/sec |
+|---|---|---|---|
+| PHP PDO | **201,866** | 0.099s | 181,567 - 243,147 |
+| Rust (laravel-rust) | **37,499** | 0.533s | 34,258 - 39,424 |
+| PHP Eloquent | **4,477** | 4.468s | 4,457 - 4,505 |
+
+Correctness: after every one of the 9 runs, all 20,000 rows were non-null and matched the formula
+(0 wrong at 1e-9), and a separate spot check of 500 random rows recomputed independently in PHP
+had 0 bad. Transaction wrapping did not break results.
+
+### What changed
+
+| | before (per-row commit) | after (one transaction) | speedup from batching |
+|---|---|---|---|
+| PDO | 660.6/s | 201,866/s | ~306x |
+| Eloquent | 485.5/s | 4,477/s | ~9.2x |
+| Rust | 4,230/s | 37,499/s | ~8.9x |
+
+**The ordering flipped.** Before: Rust > PDO > Eloquent. Now: **PDO > Rust > Eloquent.**
+Hand-written PDO is about **5.4x faster than Rust** and about 45x faster than Eloquent. Rust
+is about **8.4x faster than Eloquent**. That Rust-vs-Eloquent ratio is essentially unchanged
+from the first run (8.7x), but the PDO result is the surprise.
+
+### Why (explanations, none of this was profiled)
+
+- **Per-row time now:** PDO ~5us, Rust ~27us, Eloquent ~223us.
+- **PDO is nearly pure C.** It re-executes one prepared statement with bound parameters; there is
+  no model hydration, dirty tracking, casting or event layer. With commits out of the way, the
+  PHP interpreter isn't the bottleneck, SQLite is. This is a close-to-the-metal baseline, not an
+  ORM, so it is not a fair stand-in for "PHP app code".
+- **Rust is doing ORM-level work per row:** model hydration from the chunk, `update!` building
+  and running a statement, async awaits, and (suggested only by a source comment in
+  `sqlite.rs` mentioning a "worker thread") probably a thread hop per query. Unverified. A raw
+  `db::query!` UPDATE would likely be much closer to PDO; I did not test it.
+- **Eloquent** pays for model hydration, attribute casting, dirty checking, events, a Carbon
+  `now()` per row, and a query-builder pass per `save()`.
+- **The first run's gap was mostly I/O policy, not language.** Batching helped PDO ~306x but
+  Eloquent and Rust only ~9x, because PDO's per-row time was almost entirely commit cost.
+
+### Important caveat about the *first* run (durability mismatch)
+
+laravel-rust opens every SQLite connection with **`journal_mode=WAL` and `synchronous=NORMAL`**
+unless told otherwise (`laravel-rust-database-0.5.0/src/db/driver/sqlite.rs`, lines 437-449). PHP's
+PDO connection uses SQLite's default **`synchronous=FULL`** (I read `2` back). The shared file is
+persistently in WAL mode (Rust's migration set it), so all engines used WAL, but only PHP fsynced on
+every commit. In the per-row-commit run that handed Rust a cheaper commit (about 0.2 ms/row vs about
+1.5 ms/row for PDO). So the original "8.7x" was partly a durability-setting difference and should not
+be quoted. With one commit per run, the setting no longer matters, which is why section 7 is the
+cleaner comparison. (Also: Laravel's `config/database.php` leaves `journal_mode` and `synchronous`
+at `null`, i.e. SQLite defaults.)
+
+### Caveats on the new numbers
+
+- PDO finishes in ~0.08-0.11s, so at n=3 its median is noisy (181k-243k/s). Treat it as
+  "roughly 200k/s", not three significant figures. Rust (34k-39k) and Eloquent (4.46k-4.50k) were tight.
+- Everything measured is the in-loop work (including begin/commit), not process start-up or
+  framework boot, which would add fixed cost to the PHP artisan command and the Rust binary.
+- One machine, one dataset, PHP CLI without opcache, single-writer SQLite. Not a statement about
+  MySQL/Postgres or a networked database, where per-statement round-trip cost would change the picture.
+- The Rust timings are captured this time (output redirected to a file); `bench2_results.json` is
+  accurate for all three engines, unlike the first run's JSON.
+
+### What this means for the claim
+
+- Supported: **Rust (laravel-rust) ~8x faster than Eloquent** for this job, with commit overhead removed.
+- **Not supported:** "Rust is faster than PHP" in general. A plain PDO loop beat laravel-rust's model
+  path by ~5x on this workload. If the post compares against Eloquent specifically, say so.
+
+## 8. Rust raw `db::query!` UPDATE vs model `update!`
+
+**Added (and nothing else):** a separate command `risk:recompute-raw`
+(`rust-risk-engine/src/console/recompute_risk_scores_raw.rs`, plus a `mod` line in `console/mod.rs`).
+It is identical to `risk:recompute` (same `chunk_by_id(500)` read, same single transaction via
+`db::begin()` + `scope` + `commit()`, same timing placement), except the per-row write is
+`db::query!("UPDATE findings SET risk_score = {score}, scored_at = {now}, updated_at = {now} WHERE id = {id}").update()`
+instead of `update!`. The existing `risk:recompute` is unchanged.
+
+Same dataset (fingerprint `13f6431734702ac2eb99b0654ba66feb`), `risk_score`/`scored_at` reset before
+every run, 3 interleaved rounds, medians:
+
+| Engine | findings/sec (median) | time (median) | min - max findings/sec |
+|---|---|---|---|
+| PHP PDO | **196,574** | 0.102s | 118,856 - 201,070 |
+| Rust, raw `db::query!` UPDATE | **53,850** | 0.371s | 40,034 - 53,946 |
+| Rust, model `update!` | **37,360** | 0.535s | 36,857 - 37,637 |
+
+Correctness: after all 9 runs, 20,000 rows had non-null `risk_score` and `scored_at` and 0 differed
+from the formula by more than 1e-9.
+
+**Reading it**
+- Raw is about **1.44x faster than `update!`** (about 19us vs 27us per row, so `update!` costs roughly
+  8us per row over a raw statement).
+- PDO is still about **3.7x faster than raw Rust** (about 5us per row). So most of Rust's gap to PDO
+  is not the `update!` macro.
+- What the remaining ~13us per row consists of is **not measured**. Candidates: hydrating models out of
+  `chunk_by_id`, and per-query async/driver overhead. A fully raw read-and-write variant would separate
+  them; it was not run.
+- Raw round 1 was 0.500s versus 0.371s in rounds 2 and 3 (40k vs 54k/s), so the min-max range is wide
+  even though the median is stable. n=3.
+- PDO round 1 (118,856/s) was also slower than rounds 2-3 (~197-201k/s); the first PDO run after
+  other work looks like a warm-up effect, not verified.
+
+**Updated standing (replaces the section 7 "what this means" claim range)**
+- laravel-rust vs Eloquent: about **8.4x** (model `update!`) to about **12x** (raw update), against
+  Eloquent's ~4,477/s from section 7.
+- Hand-written PDO vs laravel-rust: **3.7x** (raw) to **5.3x** (model `update!`) faster.
+- Same caveats as section 7: one machine, one dataset, single-writer SQLite, in-loop time only, no profiling.
