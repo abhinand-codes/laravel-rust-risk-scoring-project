@@ -297,3 +297,78 @@ the formula at 1e-9, and an identical input fingerprint.
 - laravel-rust vs Eloquent (~4,477/s): about 8x (model path) to about 10-12x (raw paths).
 - Hand-written PDO vs laravel-rust: about 4x faster than the best Rust variant tried, about 5x faster than
   the model path. Same caveats as section 7 (one machine, one dataset, single-writer SQLite, in-loop time only).
+
+## 10. Where the ~15us per row goes (profiling the Rust per-row cost)
+
+**Added:** `risk:profile` (`rust-risk-engine/src/console/profile_queries.rs`), a profiling aid that times
+per-query layers inside laravel-rust. **It writes to the score columns of whatever database it points at**
+(run it against a copy via `DATABASE_URL`, or recompute afterwards). Plus a standalone `sqlite-probe` crate
+(kept outside the repo) using bare `rusqlite 0.43` (same version and `bundled` build as laravel-rust).
+Setup: 20,000 real rows, WAL + `synchronous=NORMAL`, one transaction, same raw UPDATE as `risk:recompute-fullraw`.
+
+### Result in one line
+The in-app per-row cost (~17us) splits into **~7us that is accounted for** and **~10us that only appears when
+the `risk_score` index exists in the schema, applies to *any* write, and that I could not reproduce outside
+laravel-rust and could not attribute to a line of code.**
+
+### The accounted ~7us (also the whole cost when the index is dropped)
+| Layer | us/row | How measured |
+|---|---|---|
+| Keyset read, `select_as` (40 x 500 rows) | ~0.4-0.5 | per-phase timers in the in-app replica |
+| `commit()` | ~1.1-1.8 | same |
+| Per-query dispatch floor (`SELECT 1`, in a transaction) | ~2.7-2.9 | in-app; a bare worker-thread + oneshot emulation costs ~0.8-0.9, so laravel's layers add ~2 |
+| SQLite write work (real data) | ~2-3 | bare rusqlite: 2.8-3.3 with index, 1.9-2.3 without (cached prepare) |
+| **In-app total, index dropped** | **6.7-7.7** | controlled toggles on one file (below) |
+
+### The unexplained ~10us (index present)
+Controlled, on one copy of the shared database (same file lineage, toggling only the index with `DROP/CREATE INDEX`):
+
+| State | in-app total us/row (median) |
+|---|---|
+| index present (original) | 16.2 |
+| index dropped | 7.7 |
+| index re-created | 17.5 |
+| index dropped again | 6.7 |
+
+Reproducible in both directions. Per-column variants (index present vs dropped), us/row:
+- `SET risk_score` (indexed column): 20.2 vs 10.5
+- `SET scored_at` (**non-indexed** column): 19.3 vs 7.5
+- `SET risk_score = 1.0` (indexed, same key every row): 17.0 vs 7.2
+
+(These runs were noisier than the others, with maxima up to ~33us; read the medians as approximate.)
+So the extra cost is **not index maintenance** (a non-indexed-column write is just as slow); it tracks the index
+*existing* and is paid per statement.
+
+### What was ruled out (each tested)
+- **SQLite itself:** bare rusqlite on the same real data costs ~3us per row including read and commit; the index
+  adds only ~0.8-1us.
+- **File location and layout:** bare results were identical for a file in `%TEMP%` vs `C:\laragon\www`; compacted vs
+  uncompacted made no difference in-app. (An earlier apparent location effect was my own confound: my bare test
+  had dropped the index on the copy I then reused as a "clean" file.)
+- **Worker-thread hop pattern:** a std-mpsc + tokio-oneshot worker thread on the real data costs 3.96us with the
+  index and 2.86us without.
+- **Statement caching:** bare uncached `prepare` adds only ~1-1.6us (3.9-4.9us with index).
+- **Model hydration** (section 9), **`f64` binding** (encoded as `Real`), **savepoints** (the only checkout
+  savepoints in the crate are Postgres test-mode), **journal mode** (all files WAL), **SQLite build** (same
+  `libsqlite3-sys` 0.40 `bundled`, `cache` feature on in both).
+
+### Corrections to earlier numbers in this file
+- A tight in-app loop of the same UPDATE measured only ~3.5us per row. That was misleading: it re-wrote
+  byte-identical values every run, and SQLite skips the page write when the payload is unchanged. Real writes
+  cost ~17us (index present).
+- Section 9's "~15us per row is spent in the per-query path itself" is refined here: ~5us of it is query-path and
+  SQLite cost that also exists when the index is gone; the rest is the index-dependent cost above.
+
+### What this means
+- Every Rust number in sections 4 and 7-9 was measured **with the `risk_score` index present** (the scaffold's
+  migration creates it). In the profile replica, dropping it makes laravel-rust about 2.4x faster per row
+  (about 17 -> 7us). I did not rerun the actual benchmark commands without the index, nor cost creating the
+  index afterwards, so this is not yet a benchmark claim.
+- PDO ran against the same schema (index present) at ~5us per row, so the penalty appears specific to the
+  laravel-rust path, but I did not rerun PDO with the index dropped.
+- To find the cause, the next step would be to vendor `laravel-rust-database` and enable rusqlite's trace/profile
+  callback to list every statement executed per `UPDATE` and its duration (or use a sampling profiler). Neither
+  was done.
+
+State note: profiling had left junk scores in the shared database; they were recomputed with `risk:recompute`
+and verified (20,000 rows, 0 wrong, input fingerprint unchanged, index still present).
